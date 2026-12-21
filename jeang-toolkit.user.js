@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeang Toolkit
 // @namespace    jeang-userscripts
-// @version      3.3.0
+// @version      3.4.0
 // @description  모듈형 브라우징 툴킷 — 복사/확대 해제, 길게 눌러 복사(유튜브 댓글 등), 복사 링크 정리, 경유·추적 링크 정리, 뒤로가기 가로채기·광고차단 감지·앱 설치 유도 차단, 동영상 컨트롤 패널, 유튜브 강화. 사이트별 설정(#jeang).
 // @match        *://*/*
 // @include      *
@@ -41,7 +41,7 @@
   const USER = {};
 
   /* ═══════════════════════════ 1. 환경 ═══════════════════════════ */
-  const VERSION = '3.3.0';
+  const VERSION = '3.4.0';
   const FLAG = '__jeangToolkit__';
 
   const SENSITIVE = [
@@ -938,6 +938,22 @@
     },
   });
 
+  define({
+    id: 'bootNotice', group: 'browse', default: true, top: true,
+    name: '작동 확인 알림',
+    desc: '스크립트가 이 사이트에서 실행되면 처음 한 번(버전마다) 아래쪽에 "✓ Jeang 작동 중" 표시 — 설치 확인용',
+    run() {
+      const KEY = 'jeang:seen';
+      let seen = null;
+      try { seen = localStorage.getItem(KEY); } catch (_) { return; } // 저장소를 못 쓰면 매번 뜨게 되므로 생략
+      if (seen === VERSION) return;
+      onLoad(() => later(() => {
+        try { localStorage.setItem(KEY, VERSION); } catch (_) { return; }
+        Toast.show('✓ Jeang Toolkit v' + VERSION + ' 작동 중\n설정: 주소 끝에 #jeang', 3000);
+      }, 700));
+    },
+  });
+
   /* ── 동영상 ── */
   define({
     id: 'videoPanel', group: 'video', default: true,
@@ -1308,19 +1324,34 @@
     desc: '글 선택이 안 되는 곳(유튜브 댓글 등)을 길게 누르면 "📋 글 복사", 투명막에 덮인 이미지는 "🖼 이미지 열기" 버튼 표시',
     when: () => navigator.maxTouchPoints > 0 || 'ontouchstart' in window,
     run() {
-      const HOLD = 550, SETTLE = 250, MOVE = 12;
-      let sx = 0, sy = 0, startT = null, holdTimer = 0, chip = null, hideTimer = 0;
+      const HOLD = 500, SETTLE = 200, MOVE = 12;
+      const HARD_SKIP = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [data-jeang-ui]';
+      const CONTROL = 'button, [role="button"], a[href], [role="link"], summary, label';
+      // 댓글처럼 "눌러서 펼치는" 버튼/링크 안에 본문이 들어 있는 구조 (유튜브 모바일 등)
+      const COMMENTISH = 'ytm-comment-renderer, ytm-comment-view-model, ytd-comment-view-model, ytd-comment-renderer, ' +
+        '[class*="comment" i], [id*="comment" i], [class*="reply" i]';
+      const CTRL_MIN = 20; // 버튼/링크 글자가 이보다 짧으면 "진짜 버튼"으로 보고 개입 안 함
+      let hold = null, chip = null, hideTimer = 0, shownAt = 0, swallow = 0, swallowUntil = 0;
 
-      // 누른 지점에서 위로 올라가며 "글 덩어리" 찾기 (버튼·입력칸·링크 전용 영역 제외)
+      const textOf = (el) => (el.innerText || '').trim();
+      // 누른 지점에서 위로 올라가며 "글 덩어리" 찾기
       const textBlock = (t) => {
-        let el = elOf(t), best = null;
-        if (!el || !el.closest || el.closest('input, textarea, select, button, [role="button"], [contenteditable="true"], [data-jeang-ui]')) return null;
+        let el = elOf(t);
+        if (!el || !el.closest || el.closest(HARD_SKIP)) return null;
+        const ctl = el.closest(CONTROL);
+        if (ctl) {
+          // 짧은 버튼·링크(좋아요, 메뉴, 일반 링크)는 브라우저/사이트 동작 유지
+          if (textOf(ctl).length < CTRL_MIN) return null;
+          // 링크는 댓글 영역 안일 때만 (일반 링크는 브라우저 링크 메뉴가 떠야 함)
+          if (ctl.matches('a[href], [role="link"]') && !ctl.closest(COMMENTISH)) return null;
+        }
+        let best = null;
         for (let i = 0; el && el !== document.body && el !== document.documentElement && i < 7; i++, el = el.parentElement) {
-          const txt = (el.innerText || '').trim();
+          const txt = textOf(el);
           if (!txt) continue;
           if (txt.length > 6000) break;
           best = el;
-          if (txt.length >= 2 && /^(block|flex|grid|list-item|table-cell|-webkit-box)$/.test(getComputedStyle(el).display)) break;
+          if (txt.length >= 2 && /^(block|flex|grid|list-item|table-cell|-webkit-box|inline-block)$/.test(getComputedStyle(el).display)) break;
         }
         return best;
       };
@@ -1334,6 +1365,10 @@
             button{border:0;border-radius:10px;background:rgba(255,255,255,.14);color:#fff;font:600 14px/1 system-ui,sans-serif;padding:11px 12px;
               white-space:nowrap;cursor:pointer;-webkit-tap-highlight-color:transparent}`, 'position:fixed;inset:0 auto auto 0;z-index:2147483647;');
           chip = { host: s.host, box: h('div', { class: 'c', role: 'menu' }) };
+          // 칩을 누를 때 페이지(댓글 버튼 등)로 터치가 새지 않게
+          for (const type of ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown', 'click']) {
+            listen(chip.box, type, (e) => e.stopPropagation());
+          }
           s.root.append(chip.box);
         }
         chip.box.replaceChildren(...actions.map(([label, fn]) => h('button', { role: 'menuitem', onclick: () => { hideChip(); fn(); } }, label)));
@@ -1342,21 +1377,28 @@
         chip.box.style.left = px + 'px';
         chip.box.style.top = py + 'px';
         mount(chip.host);
+        shownAt = performance.now();
+        swallow = 1; // 이 누름을 떼는 순간 생기는 클릭(링크 이동·댓글 펼치기)은 막음
         clearTimeout(hideTimer);
-        hideTimer = later(hideChip, 5000);
+        hideTimer = later(hideChip, 6000);
       };
-      const evaluate = (x, y, t) => {
+      const evaluate = (hd) => {
+        const { x, y, target } = hd;
+        // 누르는 동안 화면이 움직였으면(스크롤·스와이프) 길게 누르기가 아님
+        const el0 = elOf(target);
+        if (!el0 || !el0.isConnected) return;
+        const r = el0.getBoundingClientRect();
+        if (Math.abs(r.top - hd.top) > MOVE || Math.abs(r.left - hd.left) > MOVE) return;
         const selTxt = String(getSelection() || '').trim();
         if (selTxt) return; // 브라우저 기본 선택이 됐으면 개입하지 않음
         const stack = document.elementsFromPoint(x, y).filter((el) => !isOurUI(el));
         const img = stack.find((el) => el.tagName === 'IMG' && (el.currentSrc || el.src));
         const coveredImg = img && stack[0] !== img && !(stack[0].closest && stack[0].closest('a[href]')) ? img : null;
-        const inLink = !!(elOf(t) && elOf(t).closest && elOf(t).closest('a[href]'));
-        const block = inLink && !coveredImg ? null : textBlock(t);
+        const block = coveredImg && stack[0] && !textOf(stack[0]) ? null : textBlock(target);
         const actions = [];
         if (block) {
           actions.push(['📋 글 복사', () => {
-            const text = (block.innerText || '').trim();
+            const text = textOf(block);
             Clip.write(text).then(Health.guard((ok) => {
               if (ok) Stats.inc('textCopied');
               Toast.show(ok ? '복사했어요 (' + text.length + '자)' : '복사 실패');
@@ -1371,20 +1413,46 @@
         }
         if (actions.length) showChip(x, y, actions);
       };
-      const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
-      listen(document, 'pointerdown', (e) => {
-        if (e.pointerType !== 'touch' || !e.isPrimary) return;
-        if (isOurUI(e.target)) return;
+      const cancelHold = () => { if (hold) { clearTimeout(hold.timer); hold = null; } };
+      // 포인터 이벤트와 터치 이벤트 둘 다 받음 — 사이트가 한쪽을 막아도 동작. 같은 누름은 한 번만 처리
+      const begin = (x, y, target) => {
+        if (isOurUI(target)) return;
+        if (hold && performance.now() - hold.t0 < 80 && Math.hypot(x - hold.x, y - hold.y) < MOVE) return;
         hideChip();
-        sx = e.clientX; sy = e.clientY; startT = e.target;
         cancelHold();
-        holdTimer = later(() => { holdTimer = 0; later(() => evaluate(sx, sy, startT), SETTLE); }, HOLD);
-      }, { capture: true, passive: true });
-      listen(document, 'pointermove', (e) => {
-        if (holdTimer && Math.hypot(e.clientX - sx, e.clientY - sy) > MOVE) cancelHold();
-      }, { capture: true, passive: true });
-      listen(document, 'pointerup', () => { if (holdTimer) cancelHold(); }, { capture: true, passive: true }); // 짧은 탭
-      listen(window, 'scroll', () => { cancelHold(); hideChip(); }, { capture: true, passive: true });
+        const el = elOf(target);
+        const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0, left: 0 };
+        const hd = { x, y, target, top: r.top, left: r.left, t0: performance.now(), timer: 0 };
+        hd.timer = later(() => { hd.timer = later(() => { if (hold === hd) { hold = null; evaluate(hd); } }, SETTLE); }, HOLD);
+        hold = hd;
+      };
+      const moved = (x, y) => { if (hold && Math.hypot(x - hold.x, y - hold.y) > MOVE) cancelHold(); };
+      // 손을 일찍 떼면(짧은 탭) 취소. 길게 누른 뒤 떼는 것은 그대로 진행
+      const release = () => {
+        if (hold && performance.now() - hold.t0 < HOLD) cancelHold();
+        if (swallow) { swallow = 0; swallowUntil = performance.now() + 700; }
+      };
+      const opt = { capture: true, passive: true };
+      listen(window, 'pointerdown', (e) => { if (e.pointerType === 'touch' && e.isPrimary) begin(e.clientX, e.clientY, e.target); }, opt);
+      listen(window, 'pointermove', (e) => { if (e.pointerType === 'touch') moved(e.clientX, e.clientY); }, opt);
+      listen(window, 'pointerup', (e) => { if (e.pointerType === 'touch') release(); }, opt);
+      listen(window, 'touchstart', (e) => {
+        if (e.touches.length !== 1) { cancelHold(); return; } // 두 손가락(확대)은 무시
+        const p = e.touches[0];
+        begin(p.clientX, p.clientY, e.target);
+      }, opt);
+      listen(window, 'touchmove', (e) => { const p = e.touches[0]; if (p) moved(p.clientX, p.clientY); }, opt);
+      listen(window, 'touchend', release, opt);
+      listen(window, 'click', (e) => {
+        if (!swallowUntil) return;
+        const until = swallowUntil;
+        swallowUntil = 0;
+        if (performance.now() > until || isOurUI(e.target)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }, { capture: true });
+      // 칩이 뜬 직후의 미세한 스크롤(손가락 떼는 순간 등)로 바로 사라지지 않게
+      listen(window, 'scroll', () => { if (chip && chip.host.isConnected && performance.now() - shownAt > 400) hideChip(); }, opt);
     },
   });
   define({

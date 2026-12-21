@@ -254,7 +254,7 @@ const expect = (name, cond, detail) => {
   // ── 설정 패널 ──
   await p.goto('https://blog.example.com/post#jeang'); await p.waitForTimeout(300);
   const rows = await shadow('jeang-panel', 'return root.querySelectorAll("label.r").length');
-  expect('#jeang 으로 설정 패널 열림 (모듈 37개 + 마스터)', rows === 38, rows);
+  expect('#jeang 으로 설정 패널 열림 (모듈 38개 + 마스터)', rows === 39, rows);
   expect('패널 열면 주소의 #jeang 제거', await p.evaluate(() => !location.hash));
   const badge = await shadow('jeang-panel', 'const r=[...root.querySelectorAll("label.r")].find(x=>x.textContent.includes("복사 · 선택")); return r.querySelector(".badge").textContent');
   expect('모듈 상태 표시(작동 중)', badge === '작동 중', badge);
@@ -478,6 +478,82 @@ const expect = (name, cond, detail) => {
   await t2.waitForTimeout(200);
   expect('패널: 제목+주소 복사', (await t2.evaluate(() => navigator.clipboard.readText())) === '터치 테스트\nhttps://touch.example.com/');
   await tctx2.close();
+
+  // ── v3.4: 실제 터치(CDP 입력)로 유튜브 모바일 쇼츠 댓글 패널 모형 검증 ──
+  // 실제 m.youtube 처럼 댓글 본문이 "눌러서 펼치는 버튼/링크" 안에 있고, 패널은 스크롤 영역, body는 선택 금지
+  const YC = (i, txt, wrap) => {
+    const open = wrap === 'a' ? `<a class="YtmCommentRendererDetails" href="/shorts/abcdefgh?lc=${i}" style="display:block;color:inherit;text-decoration:none;margin-left:52px;padding:8px 0">`
+      : wrap === 'role' ? `<div role="button" tabindex="0" class="YtmCommentRendererDetails" style="display:block;margin-left:52px;padding:8px 0">`
+      : `<button class="YtmCommentRendererDetails" onclick="window.cmtTaps=(window.cmtTaps||0)+1" style="all:unset;display:block;margin-left:52px;padding:8px 0">`;
+    const close = wrap === 'a' ? '</a>' : wrap === 'role' ? '</div>' : '</button>';
+    return `<ytm-comment-thread-renderer><ytm-comment-view-model class="YtmCommentRendererHost">
+      <div style="float:left;width:40px;height:40px;border-radius:50%;background:#33c"></div>${open}
+      <div class="YtmCommentRendererHeader"><span>@user${i}</span> • 1년 전</div>
+      <div class="YtmCommentRendererText"><span class="yt-core-attributed-string" id="c${i}" role="text">${txt}</span></div>${close}
+      <div class="actions"><button id="like${i}" onclick="window.likes=(window.likes||0)+1">👍 2.2만</button><button>👎</button></div>
+    </ytm-comment-view-model></ytm-comment-thread-renderer>`;
+  };
+  const YT_LONG = '개인이 사려면 경매에 참여하거나 직접 들여와도 세금 엄청나게 내야하는데 CU에서 모든 문제를 해결해줬다? 돈 많은 수집가에겐 땡큐일듯';
+  let ycs = YC(1, YT_LONG) + YC(2, '링크로 감싼 댓글 본문도 복사가 되어야 합니다 테스트', 'a') + YC(3, 'role 버튼으로 감싼 댓글 본문도 복사되어야 합니다', 'role');
+  for (let i = 4; i <= 30; i++) ycs += YC(i, '댓글 본문 번호 ' + i + ' 입니다 테스트 텍스트');
+  const SHORTS = H(`<style>html,body{background:#000;color:#fff;-webkit-user-select:none;user-select:none;font:16px sans-serif}
+    .sheet{position:fixed;left:0;right:0;bottom:0;height:70%;background:#111;z-index:5;display:flex;flex-direction:column}
+    .body{overflow-y:auto;flex:1}</style>
+    <div style="height:30vh"><a id="ttl" href="/watch?v=zz" style="display:block;color:#fff">CU도 팔려서 당황한 편의점 초고가 위스키 영상 제목 링크입니다</a></div>
+    <ytm-engagement-panel-section-list-renderer class="sheet"><div>댓글 1.3천</div><div class="body" id="scroller">${ycs}</div></ytm-engagement-panel-section-list-renderer>
+    <script>document.addEventListener('contextmenu', (e) => e.preventDefault());</script>`);
+  const tctx3 = await browser.newContext({ viewport: { width: 412, height: 860 }, hasTouch: true, isMobile: true });
+  await tctx3.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://m.youtube.com' });
+  await tctx3.route('**/*', (r) => r.fulfill({ contentType: 'text/html; charset=utf-8', body: SHORTS }));
+  await tctx3.addInitScript(SCRIPT);
+  const y = await tctx3.newPage();
+  y.on('pageerror', (e) => errors.push('shorts:' + e.message));
+  await y.goto('https://m.youtube.com/shorts/abcdefgh'); await y.waitForTimeout(300);
+  const cdp = await tctx3.newCDPSession(y);
+  const chipNow = () => y.evaluate(() => { const c = document.getElementById('jeang-chip'); return c && c.isConnected ? [...c.shadowRoot.querySelectorAll('button')].map((b) => b.textContent) : []; });
+  const touch = async (sel, ms, { dy = 0, fingers = 1 } = {}) => {
+    const r = await y.evaluate((s) => { const el = document.querySelector(s); el.scrollIntoView({ block: 'center' }); const b = el.getBoundingClientRect(); return { x: b.left + 20, y: b.top + b.height / 2 }; }, sel);
+    await y.waitForTimeout(50);
+    const pts = (yy) => (fingers === 2 ? [{ x: r.x, y: yy, id: 0 }, { x: r.x + 80, y: yy, id: 1 }] : [{ x: r.x, y: yy }]);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: pts(r.y) });
+    for (let i = 1; dy && i <= 10; i++) { await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: pts(r.y - dy * i / 10) }); await y.waitForTimeout(16); }
+    await y.waitForTimeout(ms);
+    const during = await chipNow();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await y.waitForTimeout(250);
+    return { during, after: await chipNow() };
+  };
+  const r1 = await touch('#c1', 1000);
+  expect('[실제 터치] 쇼츠 댓글(버튼 안 본문) 길게 → "글 복사" 표시', r1.during.includes('📋 글 복사') && r1.after.includes('📋 글 복사'), r1);
+  const taps0 = await y.evaluate(() => window.cmtTaps || 0);
+  await y.evaluate(() => [...document.getElementById('jeang-chip').shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '📋 글 복사').click());
+  await y.waitForTimeout(200);
+  expect('[실제 터치] 댓글 본문만 정확히 복사 (작성자·시간 제외)', (await y.evaluate(() => navigator.clipboard.readText())) === YT_LONG);
+  expect('[실제 터치] 길게 누른 뒤 떼도, 칩을 눌러도 댓글 버튼이 눌리지 않음', taps0 === 0 && (await y.evaluate(() => window.cmtTaps || 0)) === 0, taps0);
+  const r2 = await touch('#c2', 1000);
+  expect('[실제 터치] 링크로 감싼 댓글도 "글 복사" (떼는 순간 링크 이동 안 함)', r2.after.includes('📋 글 복사') && y.url().endsWith('/shorts/abcdefgh'), { r2, url: y.url() });
+  const r3 = await touch('#c3', 1000);
+  expect('[실제 터치] role=button 으로 감싼 댓글도 "글 복사"', r3.after.includes('📋 글 복사'), r3);
+  const r4 = await touch('#c12', 1000, { dy: 160 });
+  expect('[실제 터치] 스와이프(스크롤) 후 멈춤 → 버튼 안 뜸', r4.during.length === 0 && r4.after.length === 0, r4);
+  const tapBefore = await y.evaluate(() => window.cmtTaps || 0);
+  const r5 = await touch('#c6', 80);
+  expect('[실제 터치] 짧은 탭 → 버튼 안 뜨고 댓글 펼치기는 정상 동작', r5.after.length === 0 && (await y.evaluate(() => window.cmtTaps || 0)) === tapBefore + 1, r5);
+  const r6 = await touch('#like5', 1000);
+  expect('[실제 터치] 좋아요 같은 짧은 버튼은 개입 안 함', r6.after.length === 0, r6);
+  const r7 = await touch('#c7', 1000, { fingers: 2 });
+  expect('[실제 터치] 두 손가락(확대)은 무시', r7.after.length === 0, r7);
+  const r8 = await touch('#ttl', 1000);
+  expect('[실제 터치] 댓글이 아닌 일반 링크(영상 제목)는 브라우저 링크 메뉴에 맡김', r8.after.length === 0, r8);
+
+  // 작동 확인 알림: 사이트마다 버전당 한 번
+  await y.evaluate(() => localStorage.removeItem('jeang:seen'));
+  await y.reload(); await y.waitForTimeout(1000);
+  const toastTxt = () => y.evaluate(() => { const hst = document.getElementById('jeang-toast'); const t = hst && hst.shadowRoot.querySelector('.t.on'); return t ? t.textContent : ''; });
+  expect('작동 확인 알림: 처음 방문 시 "작동 중" 표시', /작동 중/.test(await toastTxt()), await toastTxt());
+  await y.reload(); await y.waitForTimeout(1000);
+  expect('작동 확인 알림: 두 번째부터는 안 뜸', !/작동 중/.test(await toastTxt()));
+  await tctx3.close();
 
   // ── 안정성 ──
   let rateOk = 0;
