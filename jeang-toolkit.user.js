@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeang Toolkit
 // @namespace    jeang-userscripts
-// @version      3.2.0
+// @version      3.3.0
 // @description  모듈형 브라우징 툴킷 — 복사/확대 해제, 길게 눌러 복사(유튜브 댓글 등), 복사 링크 정리, 경유·추적 링크 정리, 뒤로가기 가로채기·광고차단 감지·앱 설치 유도 차단, 동영상 컨트롤 패널, 유튜브 강화. 사이트별 설정(#jeang).
 // @match        *://*/*
 // @include      *
@@ -41,7 +41,7 @@
   const USER = {};
 
   /* ═══════════════════════════ 1. 환경 ═══════════════════════════ */
-  const VERSION = '3.2.0';
+  const VERSION = '3.3.0';
   const FLAG = '__jeangToolkit__';
 
   const SENSITIVE = [
@@ -608,7 +608,7 @@
         .find((b) => { const t = label(b).trim(); return t.length < 40 && rule.dismiss.test(t); });
       // 안전조건: 작은 레이어(헤더 등)는 "닫기/웹으로" 버튼이 있을 때만 처리
       if (!btn && rule.needDismissBelow && area(layer) < rule.needDismissBelow) {
-        layer.setAttribute('data-jeang-hidden', 'skip'); // 다시 검사하지 않음
+        rule.skipped.add(layer); // 이 규칙으로는 다시 검사하지 않음 (DOM에 흔적 남기지 않음)
         return false;
       }
       if (btn) btn.click();
@@ -628,7 +628,7 @@
           done.add(el);
           for (const rule of rules) {
             const layer = findLayer(el, rule);
-            if (layer && !layer.hasAttribute('data-jeang-hidden') && handle(layer, rule)) {
+            if (layer && !layer.hasAttribute('data-jeang-hidden') && !rule.skipped.has(layer) && handle(layer, rule)) {
               acted = true;
               if (rule.backdrop) hideBackdrops();
             }
@@ -652,7 +652,7 @@
         listen(window, 'scroll', throttle(probe, 1500), { passive: true });
       });
     };
-    return { add(rule) { rules.push(rule); start(); } };
+    return { add(rule) { rule.skipped = new WeakSet(); rules.push(rule); start(); } };
   })();
 
   // 미디어 허브: 현재 주 영상 추적, 재생 이벤트 구독
@@ -1443,6 +1443,249 @@
     },
   });
 
+  /* ── 편의 기능 2차 (v3.3) ── */
+  const UA = navigator.userActivation;
+  const userActive = () => !UA || UA.isActive; // 판정 불가 브라우저에서는 막지 않음
+
+  define({
+    id: 'cookieBanner', group: 'browse', default: true,
+    name: '쿠키 동의창 자동 거부',
+    desc: '"모두 거부·필수만 허용" 버튼이 있을 때만 대신 눌러 닫기 (동의 버튼만 있는 창은 건드리지 않음)',
+    run() {
+      Overlay.add({
+        stat: 'cookieRejected', minArea: 0.03, backdrop: false, maxText: 3000, needDismissBelow: 1.01,
+        avoid: 'video',
+        re: /(cookie|쿠키)/i,
+        dismiss: /^(reject(\s+all)?(\s+cookies)?|decline(\s+all)?|deny(\s+all)?|refuse(\s+all)?|disagree|(use\s+|allow\s+|accept\s+)?(only\s+)?(strictly\s+)?(necessary|essential|required)(\s+cookies)?(\s+only)?|모두\s*거부|전체\s*거부|거부(하기)?|필수(\s*쿠키)?(만)?(\s*(허용|사용|동의))?)$/i,
+      });
+    },
+  });
+  define({
+    id: 'blockNotifPrompt', group: 'browse', default: true,
+    name: '알림 허용 요청 차단',
+    desc: '아무것도 누르지 않았는데 뜨는 "알림을 허용하시겠습니까?" 차단 (내가 버튼을 눌러 요청한 경우는 허용)',
+    when: () => !!UA && typeof Notification !== 'undefined',
+    run() {
+      const orig = Notification.requestPermission;
+      if (typeof orig === 'function') {
+        const requestPermission = function requestPermission(cb) {
+          if (Notification.permission === 'default' && !userActive()) {
+            Stats.inc('notifBlocked');
+            if (typeof cb === 'function') later(() => cb('default'), 0);
+            return Promise.resolve('default');
+          }
+          return orig.apply(this, arguments);
+        };
+        Notification.requestPermission = stealth(requestPermission, orig);
+      }
+      if (typeof PushManager !== 'undefined' && PushManager.prototype.subscribe) {
+        const sub = PushManager.prototype.subscribe;
+        const subscribe = function subscribe() {
+          if (Notification.permission !== 'granted' && !userActive()) {
+            Stats.inc('notifBlocked');
+            return Promise.reject(new DOMException('Registration failed - permission denied', 'NotAllowedError'));
+          }
+          return sub.apply(this, arguments);
+        };
+        PushManager.prototype.subscribe = stealth(subscribe, sub);
+      }
+    },
+  });
+  define({
+    id: 'blockVibrate', group: 'browse', default: true,
+    name: '진동 차단',
+    desc: '광고 등이 사용자 조작 없이 휴대폰을 진동시키는 것 차단',
+    when: () => !!UA && typeof navigator.vibrate === 'function',
+    run() {
+      const orig = Navigator.prototype.vibrate || navigator.vibrate;
+      const vibrate = function vibrate() {
+        if (!userActive()) { Stats.inc('vibrateBlocked'); return false; }
+        return orig.apply(this, arguments);
+      };
+      try { Navigator.prototype.vibrate = stealth(vibrate, orig); } catch (_) {}
+    },
+  });
+  define({
+    id: 'geoPrompt', group: 'browse', default: false,
+    name: '위치 권한 요청 차단',
+    desc: '누르지 않았는데 뜨는 위치 권한 요청 차단 (지도 앱에서 내 위치 버튼을 누르면 정상 동작)',
+    when: () => !!UA && !!navigator.geolocation,
+    run() {
+      const G = Object.getPrototypeOf(navigator.geolocation);
+      const denied = () => ({ code: 1, message: 'User denied Geolocation', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+      for (const name of ['getCurrentPosition', 'watchPosition']) {
+        const orig = G[name];
+        if (typeof orig !== 'function') continue;
+        const fake = { [name](ok, err) {
+          if (!userActive()) {
+            Stats.inc('geoBlocked');
+            if (typeof err === 'function') later(() => err(denied()), 0);
+            return name === 'watchPosition' ? 0 : undefined;
+          }
+          return orig.apply(this, arguments);
+        } }[name];
+        try { G[name] = stealth(fake, orig); } catch (_) {}
+      }
+    },
+  });
+  define({
+    id: 'allowAutocomplete', group: 'read', default: true,
+    name: '비밀번호 저장 · 자동완성 허용',
+    desc: '로그인 폼의 autocomplete="off"를 풀어 브라우저 비밀번호 저장·자동입력 사용 (가입용 new-password는 유지)',
+    run() {
+      const fix = (root) => {
+        if (!root.querySelectorAll) return;
+        root.querySelectorAll('input[type="password"]').forEach((pw) => {
+          const form = pw.form || pw.closest('form') || pw.parentElement;
+          const targets = [pw, ...(form ? form.querySelectorAll('input[type="text"], input[type="email"], input[type="tel"], input:not([type])') : [])];
+          if (form && form.getAttribute && form.getAttribute('autocomplete') === 'off') form.removeAttribute('autocomplete');
+          for (const el of targets) {
+            if ((el.getAttribute('autocomplete') || '').toLowerCase() === 'off') { el.removeAttribute('autocomplete'); Stats.inc('autocompleteFixed'); }
+          }
+        });
+      };
+      onReady(() => fix(document));
+      // 많이 추가되면 노드별 검색 대신 문서 전체를 한 번만 (비밀번호 칸은 보통 몇 개뿐이라 더 저렴)
+      DomWatch.on((nodes, overflow) => { if (overflow || nodes.length > 20) fix(document); else nodes.forEach(fix); });
+    },
+  });
+  define({
+    id: 'forceDark', group: 'read', default: false,
+    name: '강제 다크 모드',
+    desc: '다크 모드가 없는 사이트를 어둡게 (이미 어두운 사이트는 그대로, 사진·영상은 원래 색 유지)',
+    top: true,
+    run() {
+      const lum = (c) => {
+        const m = String(c).match(/rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/);
+        if (!m || (m[4] !== undefined && +m[4] === 0)) return null; // 투명
+        return (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) / 255;
+      };
+      onReady(() => {
+        const l = lum(getComputedStyle(document.body).backgroundColor) ?? lum(getComputedStyle(document.documentElement).backgroundColor) ?? 1;
+        if (l < 0.45) return; // 이미 어두움
+        Css.add(document, 'html { filter: invert(0.92) hue-rotate(180deg) !important; background: #fff !important; }' +
+          'img, video, picture, canvas, iframe, embed, object, svg image, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) !important; }');
+        Stats.inc('darkApplied');
+      });
+    },
+  });
+  define({
+    id: 'readingProgress', group: 'read', default: false, top: true,
+    name: '읽기 진행 막대',
+    desc: '긴 글에서 화면 맨 위에 얼마나 읽었는지 얇은 막대로 표시',
+    run() {
+      onReady(() => {
+        const s = shadowHost('jeang-progress', '.b{position:fixed;top:0;left:0;height:3px;width:0;background:#2e7d32;transition:width .1s;pointer-events:none}',
+          'position:fixed;top:0;left:0;right:0;height:0;z-index:2147483646;pointer-events:none;');
+        const bar = h('div', { class: 'b' });
+        s.root.append(bar);
+        let frame = 0;
+        const update = () => {
+          frame = 0;
+          const max = document.documentElement.scrollHeight - innerHeight;
+          if (max < innerHeight * 2) { bar.style.width = '0'; return; }
+          mount(s.host);
+          bar.style.width = Math.min(100, (scrollY / max) * 100).toFixed(1) + '%';
+        };
+        listen(window, 'scroll', () => { if (!frame) frame = raf(update); }, { passive: true });
+        update();
+      });
+    },
+  });
+  define({
+    id: 'selectionActions', group: 'read', default: false,
+    name: '선택한 글 바로 검색 · 번역',
+    desc: '글을 선택하면 🔍 네이버 검색 · 🌐 파파고 번역 · 📋 복사 버튼 표시',
+    run() {
+      let chip = null, timer = 0;
+      const hide = () => { if (chip) chip.host.remove(); };
+      const show = (text, rect) => {
+        if (!chip) {
+          const s = shadowHost('jeang-sel', `.c{position:fixed;display:flex;gap:6px;padding:6px;border-radius:14px;background:rgba(24,24,24,.94);
+            box-shadow:0 4px 16px rgba(0,0,0,.35);transform:translateX(-50%)}
+            button{border:0;border-radius:10px;background:rgba(255,255,255,.14);color:#fff;font:600 13px/1 system-ui,sans-serif;padding:10px 11px;white-space:nowrap}`,
+          'position:fixed;inset:0 auto auto 0;z-index:2147483647;');
+          chip = { host: s.host, box: h('div', { class: 'c' }) };
+          s.root.append(chip.box);
+        }
+        const q = encodeURIComponent(text.slice(0, 500));
+        const go = (url, stat) => () => { window.open(url, '_blank', 'noopener'); Stats.inc(stat); hide(); };
+        chip.box.replaceChildren(
+          h('button', { onclick: go('https://search.naver.com/search.naver?query=' + q, 'selSearch') }, '🔍 검색'),
+          h('button', { onclick: go('https://papago.naver.com/?sk=auto&tk=ko&st=' + q, 'selTranslate') }, '🌐 번역'),
+          h('button', { onclick: () => { Clip.write(text).then(Health.guard((ok) => Toast.show(ok ? '복사했어요' : '복사 실패'))); hide(); } }, '📋 복사'));
+        // 선택 영역 아래(안드로이드 기본 메뉴는 보통 위에 뜸)
+        chip.box.style.left = Math.min(Math.max(rect.left + rect.width / 2, 110), innerWidth - 110) + 'px';
+        chip.box.style.top = Math.min(rect.bottom + 12, innerHeight - 60) + 'px';
+        mount(chip.host);
+      };
+      listen(document, 'selectionchange', () => {
+        clearTimeout(timer);
+        timer = later(() => {
+          const sel = getSelection();
+          const text = String(sel || '').trim();
+          if (!text || text.length > 2000 || !sel.rangeCount) { hide(); return; }
+          const node = sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
+          if (node && (isEditable(node) || isOurUI(node))) { hide(); return; }
+          const rect = sel.getRangeAt(0).getBoundingClientRect();
+          if (!rect.width && !rect.height) { hide(); return; }
+          show(text, rect);
+        }, 450);
+      });
+      listen(window, 'scroll', hide, { passive: true, capture: true });
+    },
+  });
+  define({
+    id: 'ytResume', group: 'youtube', default: false,
+    name: '이어보기 (로그인 없이)',
+    desc: '보던 위치를 기억했다가 다시 열면 이어서 재생 (30초 이상 본 영상, 최근 300개). 주소에 시간(t=)이 있으면 그 시간 우선',
+    when: () => ENV.isYouTube,
+    run() {
+      const KEY = 'jeang:yt:pos', MAX = 300;
+      const load = () => { try { const v = JSON.parse(localStorage.getItem(KEY)); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch (_) { return {}; } };
+      const store = (db) => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (_) {} };
+      const vid = () => {
+        const q = new URLSearchParams(location.search).get('v');
+        return q && /^[\w-]{6,20}$/.test(q) ? q : null;
+      };
+      let lastSave = 0;
+      const save = (v, force) => {
+        const id = vid();
+        if (!id || !isFinite(v.duration) || v.duration < 60) return;
+        const now = Date.now();
+        if (!force && now - lastSave < 5000) return;
+        lastSave = now;
+        const db = load();
+        const t = Math.floor(v.currentTime);
+        if (t < 30 || t > v.duration - 20) delete db[id]; // 초반·끝부분이면 기록 삭제
+        else db[id] = [t, now];
+        const ids = Object.keys(db);
+        if (ids.length > MAX) ids.sort((a, b) => db[a][1] - db[b][1]).slice(0, ids.length - MAX).forEach((k) => delete db[k]);
+        store(db);
+      };
+      const inPlayer = (v) => v instanceof HTMLVideoElement && !!v.closest('#movie_player, .html5-video-player, #player');
+      listen(document, 'timeupdate', (e) => {
+        const v = e.target;
+        if (!inPlayer(v) || document.querySelector('.ad-showing')) return;
+        save(v, false);
+      }, true);
+      listen(document, 'pause', (e) => { if (inPlayer(e.target) && !document.querySelector('.ad-showing')) save(e.target, true); }, true);
+      listen(document, 'loadedmetadata', (e) => {
+        const v = e.target;
+        if (!inPlayer(v) || document.querySelector('.ad-showing')) return;
+        const id = vid();
+        if (!id || /[?&#]t=/.test(location.href)) return;
+        const rec = load()[id];
+        if (!Array.isArray(rec) || typeof rec[0] !== 'number') return;
+        const t = rec[0];
+        if (!isFinite(v.duration) || t < 30 || t > v.duration - 20 || v.currentTime > 5) return;
+        v.currentTime = t;
+        Stats.inc('ytResumed');
+        Toast.show('이어보기 ' + fmtClock(t).replace(/-/g, ':'), 2500);
+      }, true);
+    },
+  });
+
   /* ═══════════════════════════ 5. 설정 패널 (#jeang) ═══════════════════════════ */
   const status = new Map(); // id → 'on' | 'off' | 'n/a' | 'error'
   const defaultOf = (m) => (m.id in USER ? !!USER[m.id] : m.default);
@@ -1456,6 +1699,8 @@
     adsSkipped: '건너뛴 유튜브 광고', idleDismissed: '넘긴 "계속 시청" 창', qualitySet: '화질 고정',
     textCopied: '길게 눌러 복사한 글', imagesOpened: '연 이미지', copiedLinksCleaned: '정리해서 복사한 링크',
     snapshots: '동영상 캡처', linksCopied: '복사한 영상 링크', landscapeLocked: '가로 고정', scrolledTop: '맨 위로', scrolledBottom: '맨 아래로',
+    cookieRejected: '거부한 쿠키 동의창', notifBlocked: '막은 알림 요청', vibrateBlocked: '막은 진동', geoBlocked: '막은 위치 요청',
+    autocompleteFixed: '자동완성 허용한 입력칸', darkApplied: '다크 모드', selSearch: '선택 검색', selTranslate: '선택 번역', ytResumed: '이어보기',
   };
 
   const Panel = (() => {
@@ -1542,8 +1787,8 @@
 
       const copyClean = async () => {
         const url = (Links.strip(location.href) || location.href).replace(/#jeang$/, '');
-        try { await navigator.clipboard.writeText(url); Toast.show('깨끗한 주소를 복사했어요'); }
-        catch (_) { Toast.show(url, 4000); }
+        if (await Clip.write(url)) Toast.show('깨끗한 주소를 복사했어요');
+        else Toast.show(url, 4000);
       };
 
       const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-label': 'Jeang 설정' },
@@ -1560,6 +1805,11 @@
         stats,
         h('div', { class: 'acts' },
           h('button', { onclick: copyClean }, '🔗 깨끗한 주소 복사'),
+          h('button', { onclick: async () => {
+            const url = (Links.strip(location.href) || location.href).replace(/#jeang$/, '');
+            const text = (document.title ? document.title.trim() + '\n' : '') + url;
+            Toast.show((await Clip.write(text)) ? '제목과 주소를 복사했어요' : text, 2500);
+          } }, '📝 제목+주소 복사'),
           h('button', { onclick: () => { Store.write({}); Object.keys(site).forEach((k) => delete site[k]); markDirty(); Toast.show('이 사이트 설정을 초기화했어요'); } }, '↺ 이 사이트 설정 초기화')),
         h('div', { class: 'foot' }, '은행·결제·로그인·정부 사이트에서는 스크립트가 아예 실행되지 않아요. 모든 사이트 공통 기본값은 스크립트 맨 위 USER에서 바꿀 수 있어요.'),
         dirty);

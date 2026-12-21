@@ -89,8 +89,22 @@ const PAGES = {
     <a id="lnk" href="https://touch.example.com/x" style="display:block;padding:20px">그냥 링크</a>
     <p id="url">https://example.com/a?utm_source=x&id=1</p>
     <video id="v" muted style="width:320px;height:180px"></video>
+    <div style="height:3000px"></div>
     <script>window.opened = []; window.open = (u) => { window.opened.push(u); return null; };
-      window.lockCalls = []; if (screen.orientation) screen.orientation.lock = (o) => { lockCalls.push(o); return Promise.resolve(); };</script>`),
+      window.lockCalls = []; if (screen.orientation) screen.orientation.lock = (o) => { lockCalls.push(o); return Promise.resolve(); };</script>`, '<title>터치 테스트</title>'),
+  'https://cookie.example.com/': H(`${LONG}<div id="cb" style="position:fixed;left:0;right:0;bottom:0;height:22%;background:#fff;z-index:900">
+      이 사이트는 쿠키를 사용합니다. <button onclick="window.accepted=true">모두 동의</button> <button id="rej" onclick="window.rejected=true">모두 거부</button></div>`),
+  'https://perm.example.com/': H(`
+    <form id="login" autocomplete="off"><input id="uid" type="text" autocomplete="off"><input id="pw" type="password" autocomplete="off"></form>
+    <form><input id="newpw" type="password" autocomplete="new-password"></form>
+    <button id="vibBtn" onclick="window.vb2 = navigator.vibrate(50)">진동</button>
+    <script>
+      Notification.requestPermission().then((r) => { window.np = r; });
+      window.vb = navigator.vibrate(200);
+      navigator.geolocation.getCurrentPosition(() => { window.geo = 'ok'; }, (e) => { window.geo = e.code; });
+    </script>`),
+  'https://dark.example.com/': H(`<p>이미 어두운 사이트</p>`, '<style>html,body{background:#111;color:#eee}</style>'),
+  'https://m.youtube.com/watch?v=abcdef12': H(`<div id="movie_player" class="html5-video-player"><video id="v" style="width:320px;height:180px"></video></div>`),
   'https://normal.example.com/': H(`<nav style="user-select:none">메뉴</nav><p>평범한 본문 텍스트입니다. 차단이 없는 일반 페이지 테스트 테스트 테스트.</p>
     <div style="position:fixed;inset:0;z-index:5000;pointer-events:none" id="legit"></div>
     <div id="cookie" style="position:fixed;left:0;right:0;bottom:0;height:20%;z-index:600;background:#fff">쿠키 사용에 동의하시나요? <button>동의</button></div>`),
@@ -104,13 +118,20 @@ const expect = (name, cond, detail) => {
 };
 
 (async () => {
-  const browser = await chromium.launch();
+  // UTF-8 로캘: 기본(C) 로캘에서는 Chromium이 비ASCII 다운로드 파일명을 'download'로 바꿈 (휴대폰은 UTF-8)
+  const browser = await chromium.launch({ env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } });
   const ctx = await browser.newContext({ viewport: { width: 412, height: 860 } });
   await ctx.route('**/*', (r) => {
     const url = r.request().url();
     const body = PAGES[url] || PAGES[url.split('#')[0]] || H('<p>other</p>');
     const contentType = url.endsWith('.txt') ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8';
     return r.fulfill({ contentType, body });
+  });
+  // 헤드리스는 알림 권한이 처음부터 'denied' → 실제 휴대폰처럼 '아직 묻지 않음(default)' 상태를 재현하고 원본 호출을 기록
+  await ctx.addInitScript(() => {
+    if (location.hostname !== 'perm.example.com' || typeof Notification === 'undefined') return;
+    Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' });
+    Notification.requestPermission = function requestPermission() { window.origNotifCalls = (window.origNotifCalls || 0) + 1; return Promise.resolve('ORIG'); };
   });
   await ctx.addInitScript(SCRIPT);
   const p = await ctx.newPage();
@@ -233,7 +254,7 @@ const expect = (name, cond, detail) => {
   // ── 설정 패널 ──
   await p.goto('https://blog.example.com/post#jeang'); await p.waitForTimeout(300);
   const rows = await shadow('jeang-panel', 'return root.querySelectorAll("label.r").length');
-  expect('#jeang 으로 설정 패널 열림 (모듈 28개 + 마스터)', rows === 29, rows);
+  expect('#jeang 으로 설정 패널 열림 (모듈 37개 + 마스터)', rows === 38, rows);
   expect('패널 열면 주소의 #jeang 제거', await p.evaluate(() => !location.hash));
   const badge = await shadow('jeang-panel', 'const r=[...root.querySelectorAll("label.r")].find(x=>x.textContent.includes("복사 · 선택")); return r.querySelector(".badge").textContent');
   expect('모듈 상태 표시(작동 중)', badge === '작동 중', badge);
@@ -343,7 +364,7 @@ const expect = (name, cond, detail) => {
     t.waitForEvent('download', { timeout: 5000 }).catch(() => null),
     t.evaluate(() => [...document.getElementById('jeang-video').shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '📷 캡처').click()),
   ]);
-  expect('동영상 캡처 → PNG 다운로드', !!dl && /\.png$/.test(dl.suggestedFilename()), dl && dl.suggestedFilename());
+  expect('동영상 캡처 → PNG 다운로드 (한글 제목 파일명)', !!dl && /^터치 테스트 0-0\d\.png$/.test(dl.suggestedFilename()), dl && dl.suggestedFilename());
   await t.evaluate(() => {
     Object.defineProperty(Document.prototype, 'fullscreenElement', { configurable: true, get: () => document.getElementById('v') });
     document.dispatchEvent(new Event('fullscreenchange'));
@@ -359,6 +380,104 @@ const expect = (name, cond, detail) => {
   await t.waitForTimeout(200);
   expect('유튜브 링크 복사', (await t.evaluate(() => navigator.clipboard.readText())) === 'https://youtu.be/x');
   await tctx.close();
+
+  // ── v3.3: 편의 기능 2차 ──
+  const panelStats = async (pg) => {
+    await pg.evaluate(() => { location.hash = 'jeang'; }); await pg.waitForTimeout(250);
+    const txt = await pg.evaluate(() => document.getElementById('jeang-panel').shadowRoot.querySelector('.stats, .empty').textContent);
+    await pg.evaluate(() => document.getElementById('jeang-panel').shadowRoot.querySelector('.x').click());
+    return txt;
+  };
+  await p.goto('https://cookie.example.com/'); await p.waitForTimeout(900);
+  const CK = await p.evaluate(() => ({ rejected: !!window.rejected, accepted: !!window.accepted, shown: getComputedStyle(cb).display }));
+  expect('쿠키 동의창: "모두 거부" 클릭, 동의는 안 누름', CK.rejected && !CK.accepted, CK);
+  expect('쿠키 동의창 닫힘', CK.shown === 'none', CK);
+  await p.goto('https://normal.example.com/'); await p.waitForTimeout(600);
+  expect('거부 버튼 없는 쿠키창은 그대로', (await p.evaluate(() => getComputedStyle(cookie).display)) === 'block');
+
+  await p.goto('https://perm.example.com/'); await p.waitForTimeout(300);
+  const PM = await p.evaluate(() => ({ np: window.np, vb: window.vb }));
+  expect('자동 알림 요청 차단 (원본 미호출, default 응답)', PM.np === 'default' && !(await p.evaluate(() => window.origNotifCalls)), PM);
+  expect('자동 진동 차단', PM.vb === false, PM);
+  await p.click('#vibBtn');
+  await p.evaluate(() => { document.getElementById('vibBtn').onclick = null; });
+  await p.evaluate(() => { const b = document.createElement('button'); b.id = 'nBtn'; b.textContent = '알림'; b.onclick = () => Notification.requestPermission().then((r) => { window.np2 = r; }); document.body.append(b); });
+  await p.click('#nBtn'); await p.waitForTimeout(50);
+  expect('사용자가 누른 알림 요청은 원본으로 통과', (await p.evaluate(() => window.np2)) === 'ORIG');
+  expect('사용자가 누른 진동은 허용', (await p.evaluate(() => window.vb2)) === true, await p.evaluate(() => window.vb2));
+  expect('위장: 교체한 requestPermission은 원본 toString, vibrate는 네이티브', await p.evaluate(() => Notification.requestPermission.toString().includes('origNotifCalls') && /\[native code\]/.test(navigator.vibrate.toString())));
+  const AC = await p.evaluate(() => ({ uid: uid.getAttribute('autocomplete'), pw: pw.getAttribute('autocomplete'), form: login.getAttribute('autocomplete'), np: newpw.getAttribute('autocomplete') }));
+  expect('로그인 폼 autocomplete=off 해제', AC.uid === null && AC.pw === null && AC.form === null, AC);
+  expect('가입용 new-password는 유지', AC.np === 'new-password', AC);
+  const st1 = await panelStats(p);
+  expect('통계: 막은 알림/진동 집계', st1.includes('막은 알림 요청') && st1.includes('막은 진동'), st1);
+  expect('위치 요청 차단은 기본 꺼짐', !st1.includes('막은 위치 요청'), st1);
+  await p.evaluate(() => localStorage.setItem('jeang:v3', JSON.stringify({ modules: { geoPrompt: true } })));
+  await p.reload(); await p.waitForTimeout(300);
+  expect('켜면 자동 위치 요청 차단 (거부 코드 1)', (await p.evaluate(() => window.geo)) === 1);
+  expect('통계: 막은 위치 요청', (await panelStats(p)).includes('막은 위치 요청'));
+
+  await p.goto('https://normal.example.com/');
+  await p.evaluate(() => localStorage.setItem('jeang:v3', JSON.stringify({ modules: { forceDark: true } })));
+  await p.reload(); await p.waitForTimeout(200);
+  expect('강제 다크 모드 (켰을 때)', /invert/.test(await p.evaluate(() => getComputedStyle(document.documentElement).filter)));
+  await p.evaluate(() => localStorage.removeItem('jeang:v3'));
+  await p.goto('https://dark.example.com/');
+  await p.evaluate(() => localStorage.setItem('jeang:v3', JSON.stringify({ modules: { forceDark: true } })));
+  await p.reload(); await p.waitForTimeout(200);
+  expect('이미 어두운 사이트는 다크 미적용', !/invert/.test(await p.evaluate(() => getComputedStyle(document.documentElement).filter)));
+  await p.goto('https://long.example.com/');
+  await p.evaluate(() => localStorage.setItem('jeang:v3', JSON.stringify({ modules: { readingProgress: true } })));
+  await p.reload(); await p.waitForTimeout(200);
+  await p.evaluate(() => window.scrollTo(0, 4000)); await p.waitForTimeout(300);
+  const bw = await shadow('jeang-progress', 'return parseFloat(root.querySelector(".b").style.width)');
+  expect('읽기 진행 막대', bw > 30 && bw < 70, bw);
+
+  // 유튜브 이어보기: 실제 길이가 있는 미디어(무음 WAV 120초)
+  await p.goto('https://m.youtube.com/watch?v=abcdef12');
+  await p.evaluate(() => {
+    localStorage.setItem('jeang:v3', JSON.stringify({ modules: { ytResume: true } }));
+    localStorage.setItem('jeang:yt:pos', JSON.stringify({ abcdef12: [60, Date.now()] }));
+  });
+  await p.reload(); await p.waitForTimeout(200);
+  await p.evaluate(async () => {
+    const sec = 120, rate = 8000, n = sec * rate, buf = new ArrayBuffer(44 + n), d = new DataView(buf);
+    const w = (o, str) => [...str].forEach((c, i) => d.setUint8(o + i, c.charCodeAt(0)));
+    w(0, 'RIFF'); d.setUint32(4, 36 + n, true); w(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true);
+    d.setUint32(24, rate, true); d.setUint32(28, rate, true); d.setUint16(32, 1, true); d.setUint16(34, 8, true); w(36, 'data'); d.setUint32(40, n, true);
+    new Uint8Array(buf, 44).fill(128);
+    v.src = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    await new Promise((r) => v.addEventListener('loadedmetadata', r, { once: true }));
+    await new Promise((r) => setTimeout(r, 200));
+  });
+  expect('이어보기: 저장된 위치(60초)부터', Math.round(await p.evaluate(() => v.currentTime)) === 60, await p.evaluate(() => v.currentTime));
+  await p.evaluate(() => { v.currentTime = 90; });
+  await p.waitForTimeout(150);
+  await p.evaluate(() => v.dispatchEvent(new Event('pause')));
+  expect('이어보기: 일시정지 시 위치 저장', (await p.evaluate(() => JSON.parse(localStorage.getItem('jeang:yt:pos')).abcdef12[0])) === 90);
+  await p.evaluate(() => localStorage.clear());
+
+  // ── 터치: 선택 검색 · 제목+주소 복사 ──
+  const tctx2 = await browser.newContext({ viewport: { width: 412, height: 860 }, hasTouch: true, isMobile: true });
+  await tctx2.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://touch.example.com' });
+  await tctx2.route('**/*', (r) => r.fulfill({ contentType: 'text/html; charset=utf-8', body: PAGES[r.request().url().split('#')[0]] || H('<p>other</p>') }));
+  await tctx2.addInitScript(SCRIPT);
+  const t2 = await tctx2.newPage();
+  t2.on('pageerror', (e) => errors.push('touch2:' + e.message));
+  await t2.goto('https://touch.example.com/');
+  await t2.evaluate(() => localStorage.setItem('jeang:v3', JSON.stringify({ modules: { selectionActions: true } })));
+  await t2.reload(); await t2.waitForTimeout(200);
+  await t2.evaluate(() => getSelection().selectAllChildren(document.getElementById('free'))); await t2.waitForTimeout(700);
+  const selBtns = await t2.evaluate(() => { const c = document.getElementById('jeang-sel'); return c && c.isConnected ? [...c.shadowRoot.querySelectorAll('button')].map((b) => b.textContent) : []; });
+  expect('글 선택 → 검색·번역·복사 버튼', selBtns.join() === '🔍 검색,🌐 번역,📋 복사', selBtns);
+  await t2.evaluate(() => [...document.getElementById('jeang-sel').shadowRoot.querySelectorAll('button')][0].click());
+  expect('검색 → 네이버 검색 열기', (await t2.evaluate(() => window.opened[0])) === 'https://search.naver.com/search.naver?query=' + encodeURIComponent('자유롭게 선택 가능한 일반 글'));
+  await t2.evaluate(() => getSelection().removeAllRanges());
+  await t2.evaluate(() => { location.hash = 'jeang'; }); await t2.waitForTimeout(250);
+  await t2.evaluate(() => [...document.getElementById('jeang-panel').shadowRoot.querySelectorAll('.acts button')].find((b) => b.textContent.includes('제목+주소')).click());
+  await t2.waitForTimeout(200);
+  expect('패널: 제목+주소 복사', (await t2.evaluate(() => navigator.clipboard.readText())) === '터치 테스트\nhttps://touch.example.com/');
+  await tctx2.close();
 
   // ── 안정성 ──
   let rateOk = 0;
