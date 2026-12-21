@@ -55,7 +55,9 @@ const PAGES = {
     <video id="v2" style="width:320px;height:180px"></video>
     <video id="bgv" muted loop style="width:320px;height:180px"></video>
     <script>setTimeout(() => { const n = document.createElement('video'); n.id = 'late'; n.setAttribute('disablepictureinpicture', ''); document.body.append(n); }, 100)</script>`),
-  'https://m.youtube.com/watch?v=x': H(`<div id="movie_player" class="html5-video-player"><video id="v" style="width:320px;height:180px"></video>
+  'https://m.youtube.com/watch?v=x': H(`<style>ytm-comment-renderer{user-select:none;-webkit-user-select:none}</style>
+    <ytm-comment-renderer><div class="comment-text" id="ytc">유튜브 댓글 본문</div></ytm-comment-renderer>
+    <div class="ytp-ce-element" id="endcard">추천</div><div id="movie_player" class="html5-video-player"><video id="v" style="width:320px;height:180px"></video>
     <button class="ytp-ad-skip-button" onclick="window.skipped=(window.skipped||0)+1">skip</button></div>
     <script>window.vis = []; document.addEventListener('visibilitychange', () => vis.push(1));
       movie_player.getAvailableQualityLevels = () => ['hd1080', 'hd720', 'auto'];
@@ -76,6 +78,19 @@ const PAGES = {
     <video id="v" style="width:320px;height:180px"></video>
     <script>document.addEventListener('copy', e => e.preventDefault());</script>`),
   'https://plain.example.com/raw.txt': 'plain text file',
+  'https://long.example.com/': H(`<div style="height:9000px;background:linear-gradient(#fff,#ccc)">긴 페이지</div>`),
+  'https://touch.example.com/': H(`
+    <style>.cmt{user-select:none;-webkit-user-select:none}</style>
+    <div class="cmt" id="cmt" style="padding:20px;font-size:18px">유튜브 댓글처럼 선택이 막힌 글입니다 복사되어야 해요</div>
+    <div id="wrap" style="position:relative;width:300px;height:200px;margin-top:20px">
+      <img id="pic" src="https://touch.example.com/pic.png" style="width:300px;height:200px;display:block">
+      <div id="cover" style="position:absolute;inset:0"></div></div>
+    <p id="free" style="margin-top:20px">자유롭게 선택 가능한 일반 글</p>
+    <a id="lnk" href="https://touch.example.com/x" style="display:block;padding:20px">그냥 링크</a>
+    <p id="url">https://example.com/a?utm_source=x&id=1</p>
+    <video id="v" muted style="width:320px;height:180px"></video>
+    <script>window.opened = []; window.open = (u) => { window.opened.push(u); return null; };
+      window.lockCalls = []; if (screen.orientation) screen.orientation.lock = (o) => { lockCalls.push(o); return Promise.resolve(); };</script>`),
   'https://normal.example.com/': H(`<nav style="user-select:none">메뉴</nav><p>평범한 본문 텍스트입니다. 차단이 없는 일반 페이지 테스트 테스트 테스트.</p>
     <div style="position:fixed;inset:0;z-index:5000;pointer-events:none" id="legit"></div>
     <div id="cookie" style="position:fixed;left:0;right:0;bottom:0;height:20%;z-index:600;background:#fff">쿠키 사용에 동의하시나요? <button>동의</button></div>`),
@@ -218,7 +233,7 @@ const expect = (name, cond, detail) => {
   // ── 설정 패널 ──
   await p.goto('https://blog.example.com/post#jeang'); await p.waitForTimeout(300);
   const rows = await shadow('jeang-panel', 'return root.querySelectorAll("label.r").length');
-  expect('#jeang 으로 설정 패널 열림 (모듈 23개 + 마스터)', rows === 24, rows);
+  expect('#jeang 으로 설정 패널 열림 (모듈 28개 + 마스터)', rows === 29, rows);
   expect('패널 열면 주소의 #jeang 제거', await p.evaluate(() => !location.hash));
   const badge = await shadow('jeang-panel', 'const r=[...root.querySelectorAll("label.r")].find(x=>x.textContent.includes("복사 · 선택")); return r.querySelector(".badge").textContent');
   expect('모듈 상태 표시(작동 중)', badge === '작동 중', badge);
@@ -235,6 +250,115 @@ const expect = (name, cond, detail) => {
   expect('기본값으로 되돌리면 설정에서 삭제', await p.evaluate(() => !(JSON.parse(localStorage.getItem('jeang:v3')).modules)));
   await shadow('jeang-panel', 'root.querySelector(".x").click()');
   expect('닫기 버튼', await p.evaluate(() => !document.getElementById('jeang-panel')));
+
+  // ── v3.2: 맨 위로/아래로 ──
+  await p.goto('https://long.example.com/'); await p.waitForTimeout(200);
+  await p.evaluate(() => window.scrollTo(0, 4000)); await p.waitForTimeout(100);
+  await p.evaluate(() => window.scrollTo(0, 3700)); await p.waitForTimeout(200);
+  expect('위로 스크롤하면 ↑ 버튼 표시', (await shadow('jeang-top', 'return root.querySelector("button").className')) === 'on');
+  await shadow('jeang-top', 'root.querySelector("button").click()'); await p.waitForTimeout(1200);
+  expect('↑ 탭 → 맨 위로', (await p.evaluate(() => scrollY)) < 5);
+  await p.evaluate(() => window.scrollTo(0, 4000)); await p.waitForTimeout(100);
+  await p.evaluate(() => window.scrollTo(0, 3700)); await p.waitForTimeout(200);
+  await shadow('jeang-top', 'const b=root.querySelector("button"); b.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,composed:true}))');
+  await p.waitForTimeout(550);
+  await shadow('jeang-top', 'const b=root.querySelector("button"); b.dispatchEvent(new PointerEvent("pointerup",{bubbles:true,composed:true})); b.click()');
+  await p.waitForTimeout(1200);
+  expect('↑ 길게 → 맨 아래로', (await p.evaluate(() => scrollY + innerHeight >= document.documentElement.scrollHeight - 5)));
+
+  // ── v3.2: 유튜브 글 선택 · 플레이어 정리 ──
+  await p.goto('https://m.youtube.com/watch?v=x'); await p.waitForTimeout(200);
+  expect('유튜브 댓글 글 선택 허용', (await p.evaluate(() => getComputedStyle(ytc).userSelect)) === 'text');
+  expect('엔드 스크린 카드 숨김', (await p.evaluate(() => getComputedStyle(endcard).display)) === 'none');
+
+  // ── v3.2: 터치 기기 전용 (길게 눌러 복사 · 링크 정리 · 캡처 · 가로 고정) ──
+  const tctx = await browser.newContext({ viewport: { width: 412, height: 860 }, hasTouch: true, isMobile: true });
+  await tctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://touch.example.com' });
+  await tctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://m.youtube.com' });
+  await tctx.route('**/*', (r) => {
+    const url = r.request().url();
+    if (url.endsWith('.png')) return r.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64') });
+    return r.fulfill({ contentType: 'text/html; charset=utf-8', body: PAGES[url] || H('<p>other</p>') });
+  });
+  await tctx.addInitScript(SCRIPT);
+  const t = await tctx.newPage();
+  t.on('pageerror', (e) => errors.push('touch:' + e.message));
+  const press = (sel, ms) => t.evaluate(async ([s, d]) => {
+    const el = document.querySelector(s); const r = el.getBoundingClientRect();
+    const o = { bubbles: true, composed: true, pointerType: 'touch', isPrimary: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    el.dispatchEvent(new PointerEvent('pointerdown', o));
+    await new Promise((res) => setTimeout(res, d));
+    el.dispatchEvent(new PointerEvent('pointerup', o));
+    await new Promise((res) => setTimeout(res, 400));
+    const c = document.getElementById('jeang-chip');
+    return c && c.isConnected ? [...c.shadowRoot.querySelectorAll('button')].map((b) => b.textContent) : [];
+  }, [sel, ms]);
+  const chipClick = (label) => t.evaluate((l) => [...document.getElementById('jeang-chip').shadowRoot.querySelectorAll('button')].find((b) => b.textContent === l).click(), label);
+  await t.goto('https://touch.example.com/'); await t.waitForTimeout(200);
+  const c1 = await press('#cmt', 700);
+  expect('길게 누르기: 선택 막힌 글에 "글 복사" 표시', c1.includes('📋 글 복사'), c1);
+  await chipClick('📋 글 복사'); await t.waitForTimeout(200);
+  expect('길게 누르기: 글이 클립보드에 복사됨', (await t.evaluate(() => navigator.clipboard.readText())) === '유튜브 댓글처럼 선택이 막힌 글입니다 복사되어야 해요');
+  expect('짧은 탭에는 버튼 없음', (await press('#cmt', 120)).length === 0);
+  const c2 = await press('#cover', 700);
+  expect('투명막에 덮인 이미지: "이미지 열기" 표시', c2.includes('🖼 이미지 열기'), c2);
+  await chipClick('🖼 이미지 열기');
+  expect('이미지 열기 → 원본 주소', (await t.evaluate(() => window.opened[0])) === 'https://touch.example.com/pic.png');
+  expect('일반 링크 길게 누르기엔 개입 안 함(브라우저 메뉴 유지)', (await press('#lnk', 700)).length === 0);
+  await t.evaluate(() => { getSelection().selectAllChildren(document.getElementById('free')); });
+  expect('브라우저 선택이 된 경우 개입 안 함', (await t.evaluate(async () => {
+    const el = document.getElementById('free'); const r = el.getBoundingClientRect();
+    const o = { bubbles: true, pointerType: 'touch', isPrimary: true, clientX: r.left + 5, clientY: r.top + 5 };
+    el.dispatchEvent(new PointerEvent('pointerdown', o)); getSelection().selectAllChildren(el);
+    await new Promise((res) => setTimeout(res, 1000));
+    return !document.getElementById('jeang-chip') || !document.getElementById('jeang-chip').isConnected;
+  })));
+  await t.evaluate(() => getSelection().removeAllRanges());
+
+  await t.evaluate(() => navigator.clipboard.writeText('https://youtu.be/abc?si=XYZ123'));
+  expect('공유 버튼 복사(Clipboard API) 링크 정리: si 제거', (await t.evaluate(() => navigator.clipboard.readText())) === 'https://youtu.be/abc');
+  await t.evaluate(() => navigator.clipboard.writeText('그냥 글 https://youtu.be/abc?si=1'));
+  expect('URL만 있는 게 아니면 그대로 복사', (await t.evaluate(() => navigator.clipboard.readText())) === '그냥 글 https://youtu.be/abc?si=1');
+  expect('위장: Clipboard.writeText toString 네이티브', await t.evaluate(() => /\[native code\]/.test(Clipboard.prototype.writeText.toString())));
+  const copied = await t.evaluate(() => {
+    getSelection().selectAllChildren(document.getElementById('url'));
+    const dt = new DataTransfer();
+    document.getElementById('url').dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }));
+    getSelection().removeAllRanges();
+    return dt.getData('text/plain');
+  });
+  expect('직접 선택 복사한 주소도 정리', copied === 'https://example.com/a?id=1', copied);
+
+  // 캡처 · 가로 고정: 캔버스 스트림을 실제 영상 소스로 사용
+  await t.evaluate(async () => {
+    const c = document.createElement('canvas'); c.width = 320; c.height = 180;
+    const g = c.getContext('2d'); g.fillStyle = '#c00'; g.fillRect(0, 0, 320, 180);
+    window.__paint = setInterval(() => { g.fillRect(Math.random() * 300, 0, 5, 5); }, 50);
+    v.srcObject = c.captureStream(15); await v.play();
+    await new Promise((r) => setTimeout(r, 400));
+  });
+  const vopen = () => t.evaluate(() => { const b = document.getElementById('jeang-video').shadowRoot.querySelector('.fab'); b.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true })); b.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, composed: true })); });
+  await vopen();
+  const [dl] = await Promise.all([
+    t.waitForEvent('download', { timeout: 5000 }).catch(() => null),
+    t.evaluate(() => [...document.getElementById('jeang-video').shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '📷 캡처').click()),
+  ]);
+  expect('동영상 캡처 → PNG 다운로드', !!dl && /\.png$/.test(dl.suggestedFilename()), dl && dl.suggestedFilename());
+  await t.evaluate(() => {
+    Object.defineProperty(Document.prototype, 'fullscreenElement', { configurable: true, get: () => document.getElementById('v') });
+    document.dispatchEvent(new Event('fullscreenchange'));
+  });
+  await t.waitForTimeout(100);
+  expect('가로 영상 전체화면 → 가로 고정 요청', (await t.evaluate(() => window.lockCalls[0])) === 'landscape', await t.evaluate(() => window.lockCalls));
+  await t.evaluate(() => clearInterval(window.__paint));
+
+  await t.goto('https://m.youtube.com/watch?v=x'); await t.waitForTimeout(200);
+  await t.evaluate(() => v.dispatchEvent(new Event('play')));
+  await vopen();
+  await t.evaluate(() => [...document.getElementById('jeang-video').shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '🔗 시간 링크').click());
+  await t.waitForTimeout(200);
+  expect('유튜브 링크 복사', (await t.evaluate(() => navigator.clipboard.readText())) === 'https://youtu.be/x');
+  await tctx.close();
 
   // ── 안정성 ──
   let rateOk = 0;

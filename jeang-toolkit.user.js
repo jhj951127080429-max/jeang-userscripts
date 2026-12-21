@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Jeang Toolkit
 // @namespace    jeang-userscripts
-// @version      3.1.0
-// @description  모듈형 브라우징 툴킷 — 복사/확대 해제, 경유·추적 링크 정리, 뒤로가기 가로채기·광고차단 감지·앱 설치 유도 차단, 동영상 컨트롤 패널, 유튜브 강화. 사이트별 설정(#jeang).
+// @version      3.2.0
+// @description  모듈형 브라우징 툴킷 — 복사/확대 해제, 길게 눌러 복사(유튜브 댓글 등), 복사 링크 정리, 경유·추적 링크 정리, 뒤로가기 가로채기·광고차단 감지·앱 설치 유도 차단, 동영상 컨트롤 패널, 유튜브 강화. 사이트별 설정(#jeang).
 // @match        *://*/*
 // @include      *
 // @run-at       document-start
@@ -41,7 +41,7 @@
   const USER = {};
 
   /* ═══════════════════════════ 1. 환경 ═══════════════════════════ */
-  const VERSION = '3.1.0';
+  const VERSION = '3.2.0';
   const FLAG = '__jeangToolkit__';
 
   const SENSITIVE = [
@@ -104,6 +104,7 @@
     setInterval: window.setInterval,
     raf: window.requestAnimationFrame,
     MutationObserver: window.MutationObserver,
+    clipWrite: typeof Clipboard !== 'undefined' && Clipboard.prototype.writeText ? Clipboard.prototype.writeText : null,
   });
 
   /* ═══════════════════════════ 2. 코어 ═══════════════════════════ */
@@ -257,6 +258,30 @@
       },
     };
   })();
+
+  // 클립보드 쓰기: Clipboard API(원본) → 실패 시 execCommand 폴백. 성공 여부 반환
+  const Clip = {
+    async write(text) {
+      if (N.clipWrite && navigator.clipboard) {
+        try { await N.clipWrite.call(navigator.clipboard, text); return true; } catch (_) { /* 권한/포커스 문제 → 폴백 */ }
+      }
+      try {
+        const ta = h('textarea', { 'data-jeang-ui': true, readonly: true, 'aria-hidden': 'true' });
+        ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;';
+        ta.value = text;
+        document.documentElement.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+      } catch (_) { return false; }
+    },
+  };
+  const fmtClock = (sec) => {
+    const t = Math.max(0, Math.floor(sec || 0));
+    const hh = Math.floor(t / 3600), mm = Math.floor((t % 3600) / 60), ss = t % 60;
+    return (hh ? hh + '-' + String(mm).padStart(2, '0') : String(mm)) + '-' + String(ss).padStart(2, '0');
+  };
 
   /* ═══════════════════════════ 3. 엔진 ═══════════════════════════ */
 
@@ -879,14 +904,26 @@
           'font:700 18px/1 system-ui,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:opacity .25s,transform .25s}' +
           '.off{opacity:0;pointer-events:none;transform:translateY(8px)}.on{opacity:.85}',
         'position:fixed;right:12px;bottom:88px;z-index:2147483645;');
-        let t = 0, lastY = scrollY, raf = 0;
-        const btn = h('button', { class: 'off', 'aria-label': '맨 위로', onclick: () => { window.scrollTo({ top: 0, behavior: 'smooth' }); hideBtn(); } }, '↑');
+        let t = 0, lastY = scrollY, frame = 0, downAt = 0, held = false;
         const hideBtn = () => { btn.className = 'off'; };
+        // 탭: 맨 위로 · 길게: 맨 아래로
+        const btn = h('button', {
+          class: 'off', 'aria-label': '맨 위로 (길게 누르면 맨 아래로)',
+          onpointerdown: () => { downAt = performance.now(); },
+          onpointerup: () => { held = performance.now() - downAt >= 500; },
+          onclick: () => {
+            const bottom = held;
+            held = false;
+            window.scrollTo({ top: bottom ? document.documentElement.scrollHeight : 0, behavior: 'smooth' });
+            Stats.inc(bottom ? 'scrolledBottom' : 'scrolledTop');
+            hideBtn();
+          },
+        }, '↑');
         s.root.append(btn);
         listen(window, 'scroll', () => {
-          if (raf) return;
-          raf = raf(() => {
-            raf = 0;
+          if (frame) return;
+          frame = raf(() => {
+            frame = 0;
             const y = scrollY, up = y < lastY - 6;
             lastY = y;
             if (y > innerHeight * 2 && up) {
@@ -927,6 +964,45 @@
         else Toast.show('이 브라우저는 PiP 미지원');
       };
       const toggleLoop = () => { const v = cur(); if (!v) return; v.loop = !v.loop; Toast.show(v.loop ? '반복 켜짐' : '반복 꺼짐'); if (ui) ui.render(); };
+      // 현재 화면 캡처 → PNG 저장 (보호된/교차 출처 영상은 브라우저가 막으므로 안내)
+      const snapshot = () => {
+        const v = cur();
+        if (!v) return;
+        if (v.readyState < 2 || !v.videoWidth) { Toast.show('아직 캡처할 화면이 없어요'); return; }
+        try {
+          const c = N.createElement.call(document, 'canvas');
+          c.width = v.videoWidth;
+          c.height = v.videoHeight;
+          c.getContext('2d').drawImage(v, 0, 0);
+          c.toBlob(Health.guard((blob) => {
+            if (!blob) { Toast.show('이 영상은 캡처할 수 없어요'); return; }
+            const name = ((document.title || 'video').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 60) || 'video') + ' ' + fmtClock(v.currentTime) + '.png';
+            const a = h('a', { href: URL.createObjectURL(blob), download: name });
+            a.click();
+            later(() => URL.revokeObjectURL(a.href), 5000);
+            Stats.inc('snapshots');
+            Toast.show('캡처 저장: ' + name);
+          }), 'image/png');
+        } catch (_) { Toast.show('이 영상은 캡처할 수 없어요 (보호된 영상)'); }
+      };
+      // 링크 복사: 유튜브는 "지금 시간부터" 링크, 그 외는 추적값 없는 페이지 주소
+      const ytId = () => {
+        if (!ENV.isYouTube) return null;
+        const q = new URLSearchParams(location.search).get('v');
+        if (q) return q;
+        const m = location.pathname.match(/^\/(shorts|live|embed)\/([\w-]{6,})/);
+        return m ? m[2] : null;
+      };
+      const copyLink = () => {
+        const v = cur();
+        const t = v ? Math.floor(v.currentTime) : 0;
+        const id = ytId();
+        const url = id ? 'https://youtu.be/' + id + (t > 0 ? '?t=' + t : '') : (Links.strip(location.href) || location.href).split('#')[0];
+        Clip.write(url).then(Health.guard((ok) => {
+          Stats.inc('linksCopied');
+          Toast.show((ok ? (id && t > 0 ? '현재 시간 링크 복사됨' : '링크 복사됨') : '복사 실패 — 직접 복사하세요') + '\n' + url, 3000);
+        }));
+      };
 
       const CSS = `
         .fab{width:44px;height:44px;border-radius:50%;border:0;background:rgba(0,0,0,.6);color:#fff;font:700 13px/1 system-ui,sans-serif;
@@ -939,6 +1015,7 @@
         .row{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
         .menu button{border:0;border-radius:9px;background:rgba(255,255,255,.12);color:#fff;font:inherit;padding:9px 0;cursor:pointer}
         .menu button.act{background:#2e7d32}
+        .row2{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px}
         .cfg{width:100%;margin-top:6px}`;
 
       const build = () => {
@@ -953,6 +1030,9 @@
             h('button', { onclick: () => seek(10) }, '+10'),
             h('button', { onclick: () => { pip(); close(); } }, 'PiP'),
             loopBtn),
+          h('div', { class: 'row2' },
+            h('button', { onclick: () => { snapshot(); close(); } }, '📷 캡처'),
+            h('button', { onclick: () => { copyLink(); close(); } }, ENV.isYouTube ? '🔗 시간 링크' : '🔗 링크')),
           h('button', { class: 'cfg', onclick: () => { close(); Panel.open(); } }, '⚙ Jeang 설정'));
         s.root.append(menu, fab);
 
@@ -1194,6 +1274,175 @@
     },
   });
 
+  define({
+    id: 'ytTextSelect', group: 'youtube', default: true,
+    name: '댓글 · 설명 · 제목 글 선택',
+    desc: '유튜브 댓글·영상 설명·제목의 글 선택/복사 허용 (선택이 안 되면 "길게 눌러 복사"가 대신 처리)',
+    when: () => ENV.isYouTube,
+    run() {
+      const T = [
+        // PC
+        '#content-text', 'ytd-comment-view-model #content-text', 'yt-attributed-string#content-text',
+        'ytd-text-inline-expander', '#description-inline-expander', '#description', 'h1.ytd-watch-metadata', '#title h1',
+        // 모바일
+        'ytm-comment-renderer .comment-text', '.comment-content', 'ytm-comment-view-model', '.YtmCommentRendererText',
+        'ytm-expandable-video-description-body-renderer', '.slim-video-metadata-title', '.slim-video-information-title',
+        'ytm-slim-video-metadata-section-renderer h2', '.yt-core-attributed-string--white-space-pre-wrap',
+      ];
+      const sel = T.map((x) => x + ', ' + x + ' *').join(', ');
+      Css.page(sel + ' { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }');
+    },
+  });
+  define({
+    id: 'ytCleanPlayer', group: 'youtube', default: true,
+    name: '플레이어 화면 정리',
+    desc: '영상 끝부분 추천 카드(엔드 스크린)·정보 카드 알림·일시정지 시 "동영상 더보기" 숨기기',
+    when: () => ENV.isYouTube,
+    run() {
+      Css.page('.ytp-ce-element, .ytp-cards-teaser, .ytp-pause-overlay, .ytp-pause-overlay-container { display: none !important; }');
+    },
+  });
+  define({
+    id: 'longPressCopy', group: 'read', default: true,
+    name: '길게 눌러 복사 도우미',
+    desc: '글 선택이 안 되는 곳(유튜브 댓글 등)을 길게 누르면 "📋 글 복사", 투명막에 덮인 이미지는 "🖼 이미지 열기" 버튼 표시',
+    when: () => navigator.maxTouchPoints > 0 || 'ontouchstart' in window,
+    run() {
+      const HOLD = 550, SETTLE = 250, MOVE = 12;
+      let sx = 0, sy = 0, startT = null, holdTimer = 0, chip = null, hideTimer = 0;
+
+      // 누른 지점에서 위로 올라가며 "글 덩어리" 찾기 (버튼·입력칸·링크 전용 영역 제외)
+      const textBlock = (t) => {
+        let el = elOf(t), best = null;
+        if (!el || !el.closest || el.closest('input, textarea, select, button, [role="button"], [contenteditable="true"], [data-jeang-ui]')) return null;
+        for (let i = 0; el && el !== document.body && el !== document.documentElement && i < 7; i++, el = el.parentElement) {
+          const txt = (el.innerText || '').trim();
+          if (!txt) continue;
+          if (txt.length > 6000) break;
+          best = el;
+          if (txt.length >= 2 && /^(block|flex|grid|list-item|table-cell|-webkit-box)$/.test(getComputedStyle(el).display)) break;
+        }
+        return best;
+      };
+      const hideChip = () => { clearTimeout(hideTimer); if (chip) chip.host.remove(); };
+      const showChip = (x, y, actions) => {
+        if (!chip) {
+          const s = shadowHost('jeang-chip', `
+            .c{position:fixed;display:flex;gap:6px;padding:6px;border-radius:14px;background:rgba(24,24,24,.94);box-shadow:0 4px 16px rgba(0,0,0,.35);
+              transform:translate(-50%,-100%);animation:in .12s ease-out}
+            @keyframes in{from{opacity:0;transform:translate(-50%,-90%)}to{opacity:1;transform:translate(-50%,-100%)}}
+            button{border:0;border-radius:10px;background:rgba(255,255,255,.14);color:#fff;font:600 14px/1 system-ui,sans-serif;padding:11px 12px;
+              white-space:nowrap;cursor:pointer;-webkit-tap-highlight-color:transparent}`, 'position:fixed;inset:0 auto auto 0;z-index:2147483647;');
+          chip = { host: s.host, box: h('div', { class: 'c', role: 'menu' }) };
+          s.root.append(chip.box);
+        }
+        chip.box.replaceChildren(...actions.map(([label, fn]) => h('button', { role: 'menuitem', onclick: () => { hideChip(); fn(); } }, label)));
+        const px = Math.min(Math.max(x, 90), innerWidth - 90);
+        const py = Math.max(y - 24, 64);
+        chip.box.style.left = px + 'px';
+        chip.box.style.top = py + 'px';
+        mount(chip.host);
+        clearTimeout(hideTimer);
+        hideTimer = later(hideChip, 5000);
+      };
+      const evaluate = (x, y, t) => {
+        const selTxt = String(getSelection() || '').trim();
+        if (selTxt) return; // 브라우저 기본 선택이 됐으면 개입하지 않음
+        const stack = document.elementsFromPoint(x, y).filter((el) => !isOurUI(el));
+        const img = stack.find((el) => el.tagName === 'IMG' && (el.currentSrc || el.src));
+        const coveredImg = img && stack[0] !== img && !(stack[0].closest && stack[0].closest('a[href]')) ? img : null;
+        const inLink = !!(elOf(t) && elOf(t).closest && elOf(t).closest('a[href]'));
+        const block = inLink && !coveredImg ? null : textBlock(t);
+        const actions = [];
+        if (block) {
+          actions.push(['📋 글 복사', () => {
+            const text = (block.innerText || '').trim();
+            Clip.write(text).then(Health.guard((ok) => {
+              if (ok) Stats.inc('textCopied');
+              Toast.show(ok ? '복사했어요 (' + text.length + '자)' : '복사 실패');
+            }));
+          }]);
+        }
+        if (coveredImg) {
+          actions.push(['🖼 이미지 열기', () => {
+            window.open(coveredImg.currentSrc || coveredImg.src, '_blank', 'noopener');
+            Stats.inc('imagesOpened');
+          }]);
+        }
+        if (actions.length) showChip(x, y, actions);
+      };
+      const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
+      listen(document, 'pointerdown', (e) => {
+        if (e.pointerType !== 'touch' || !e.isPrimary) return;
+        if (isOurUI(e.target)) return;
+        hideChip();
+        sx = e.clientX; sy = e.clientY; startT = e.target;
+        cancelHold();
+        holdTimer = later(() => { holdTimer = 0; later(() => evaluate(sx, sy, startT), SETTLE); }, HOLD);
+      }, { capture: true, passive: true });
+      listen(document, 'pointermove', (e) => {
+        if (holdTimer && Math.hypot(e.clientX - sx, e.clientY - sy) > MOVE) cancelHold();
+      }, { capture: true, passive: true });
+      listen(document, 'pointerup', () => { if (holdTimer) cancelHold(); }, { capture: true, passive: true }); // 짧은 탭
+      listen(window, 'scroll', () => { cancelHold(); hideChip(); }, { capture: true, passive: true });
+    },
+  });
+  define({
+    id: 'cleanCopiedLinks', group: 'privacy', default: true,
+    name: '복사한 링크 자동 정리',
+    desc: '주소를 복사하면(공유 버튼 포함) 경유·추적값을 뺀 깨끗한 주소로 복사 — 유튜브 공유 링크의 si 등',
+    run() {
+      const cleanText = (text) => {
+        if (typeof text !== 'string' || text.length > 4000) return null;
+        const t = text.trim();
+        if (!/^https?:\/\/\S+$/i.test(t)) return null;
+        let next = Links.unwrap(t, false) || t;
+        next = Links.strip(next) || next;
+        return next !== t ? text.replace(t, next) : null;
+      };
+      // (1) 사이트 공유 버튼이 쓰는 Clipboard API
+      if (N.clipWrite) {
+        const writeText = function writeText(text) {
+          let c = null;
+          try { c = cleanText(text); } catch (_) { c = null; }
+          if (c) Stats.inc('copiedLinksCleaned');
+          return N.clipWrite.call(this, c || text);
+        };
+        Clipboard.prototype.writeText = stealth(writeText, N.clipWrite);
+      }
+      // (2) 사용자가 직접 선택해 복사 / 사이트가 textarea+execCommand로 복사 — 가장 마지막 단계(window 버블)에서 처리
+      listen(window, 'copy', (e) => {
+        if (!e.clipboardData) return;
+        const el = elOf(e.target);
+        let sel = '';
+        if (el && /^(INPUT|TEXTAREA)$/.test(el.tagName) && typeof el.selectionStart === 'number') sel = el.value.slice(el.selectionStart, el.selectionEnd);
+        if (!sel) sel = String(getSelection() || '');
+        const c = cleanText(sel);
+        if (!c) return;
+        e.clipboardData.setData('text/plain', c);
+        N.preventDefault.call(e);
+        Stats.inc('copiedLinksCleaned');
+      });
+    },
+  });
+  define({
+    id: 'fullscreenLandscape', group: 'video', default: true,
+    name: '전체화면 시 가로 고정',
+    desc: '가로 영상을 전체화면으로 보면 자동으로 가로 화면으로 회전 (휴대폰)',
+    when: () => !!(screen.orientation && screen.orientation.lock) && (navigator.maxTouchPoints > 0 || ENV.isMobile),
+    run() {
+      const onFs = () => {
+        const fs = document.fullscreenElement || document.webkitFullscreenElement;
+        if (!fs) { try { screen.orientation.unlock(); } catch (_) {} return; }
+        const v = fs.tagName === 'VIDEO' ? fs : (VideoHub.current && fs.contains(VideoHub.current) ? VideoHub.current : fs.querySelector('video'));
+        if (!v || !v.videoWidth || v.videoWidth <= v.videoHeight) return;
+        screen.orientation.lock('landscape').then(Health.guard(() => Stats.inc('landscapeLocked')), () => {});
+      };
+      listen(document, 'fullscreenchange', onFs);
+      listen(document, 'webkitfullscreenchange', onFs);
+    },
+  });
+
   /* ═══════════════════════════ 5. 설정 패널 (#jeang) ═══════════════════════════ */
   const status = new Map(); // id → 'on' | 'off' | 'n/a' | 'error'
   const defaultOf = (m) => (m.id in USER ? !!USER[m.id] : m.default);
@@ -1205,6 +1454,8 @@
     adblockWalls: '제거한 광고차단 팝업', appNags: '닫은 앱 설치 유도',
     pipUnlocked: 'PiP 허용한 영상', mediaPaused: '멈춘 중복 재생',
     adsSkipped: '건너뛴 유튜브 광고', idleDismissed: '넘긴 "계속 시청" 창', qualitySet: '화질 고정',
+    textCopied: '길게 눌러 복사한 글', imagesOpened: '연 이미지', copiedLinksCleaned: '정리해서 복사한 링크',
+    snapshots: '동영상 캡처', linksCopied: '복사한 영상 링크', landscapeLocked: '가로 고정', scrolledTop: '맨 위로', scrolledBottom: '맨 아래로',
   };
 
   const Panel = (() => {
